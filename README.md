@@ -31,6 +31,14 @@ The cost is resolution: expect **720p**, not 4K. That is the honest trade —
 | Apple TV | usually works |
 | Hulu | has historically blocked Linux; may need a user-agent override |
 
+## Install
+
+Get ssh installed or use konsole (in desktop mode)
+
+```sh
+curl -sSfL https://raw.githubusercontent.com/konsumer/tvdeck/main/install.sh | bash
+```
+
 ## Requirements
 
 **Google Chrome or Chromium with Widevine.** Steam's built-in browser has no
