@@ -1,0 +1,211 @@
+#!/usr/bin/env python3
+"""Put each streaming service into Steam as its own shortcut.
+
+shortcuts.vdf is a file Steam owns and the user's own entries live in it, so
+ours are tagged and merged rather than overwritten, and the file is backed up
+before the first write.
+"""
+
+import os
+import shutil
+import struct
+import subprocess
+import sys
+import urllib.request
+import zlib
+from pathlib import Path
+
+TAG = 'tvdeck'
+MAP, STR, INT, END = 0x00, 0x01, 0x02, 0x08
+HERE = Path(__file__).resolve().parent
+SERVICES = Path(os.environ.get('TVDECK_SERVICES', HERE / 'services.conf'))
+
+# --- binary vdf ------------------------------------------------------------
+
+def _cstr(buf, i):
+  j = buf.index(b'\x00', i)
+  return buf[i:j].decode('utf-8', 'replace'), j + 1
+
+
+def vdf_load(buf):
+  """Parse binary VDF into nested dicts, preserving key order."""
+  def parse(i):
+    out = {}
+    while True:
+      t = buf[i]; i += 1
+      if t == END:
+        return out, i
+      key, i = _cstr(buf, i)
+      if t == MAP:
+        out[key], i = parse(i)
+      elif t == STR:
+        out[key], i = _cstr(buf, i)
+      elif t == INT:
+        out[key] = struct.unpack('<i', buf[i:i + 4])[0]; i += 4
+      else:
+        raise ValueError(f'unknown vdf type {t:#x} at {i}')
+  root, _ = parse(0)
+  return root
+
+
+def vdf_dump(obj):
+  out = bytearray()
+  def emit(d):
+    for k, v in d.items():
+      key = k.encode('utf-8') + b'\x00'
+      if isinstance(v, dict):
+        out.append(MAP); out.extend(key); emit(v); out.append(END)
+      elif isinstance(v, bool):
+        out.append(INT); out.extend(key); out.extend(struct.pack('<i', int(v)))
+      elif isinstance(v, int):
+        out.append(INT); out.extend(key); out.extend(struct.pack('<i', v))
+      else:
+        out.append(STR); out.extend(key); out.extend(str(v).encode('utf-8') + b'\x00')
+  emit(obj)
+  out.append(END)
+  return bytes(out)
+
+
+def shortcut_appid(exe, name):
+  """Steam's id for a non-Steam shortcut, used to name its artwork."""
+  crc = zlib.crc32(exe.encode('utf-8') + name.encode('utf-8')) & 0xffffffff
+  return crc | 0x80000000
+
+
+# --- services --------------------------------------------------------------
+
+def services():
+  """(name, url, icon-domain) from the data file."""
+  for line in SERVICES.read_text().splitlines():
+    line = line.strip()
+    if not line or line.startswith('#'):
+      continue
+    parts = line.split('|')
+    if len(parts) >= 2:
+      yield parts[0].strip(), parts[1].strip(), (parts[2].strip() if len(parts) > 2 else '')
+
+
+def fetch_icon(domain, dest):
+  """Best-effort service logo. A missing icon is cosmetic, never fatal."""
+  if not domain:
+    return None
+  candidates = [
+    'https://%s/apple-touch-icon.png' % domain,
+    'https://%s/apple-touch-icon-precomposed.png' % domain,
+    'https://www.google.com/s2/favicons?sz=256&domain=%s' % domain,
+  ]
+  for url in candidates:
+    try:
+      req = urllib.request.Request(url, headers={'User-Agent': 'Mozilla/5.0'})
+      with urllib.request.urlopen(req, timeout=10) as r:
+        data = r.read()
+      if len(data) > 500:            # skip 1x1 and error pages
+        dest.write_bytes(data)
+        return dest
+    except Exception:
+      continue
+  return None
+
+
+# --- steam -----------------------------------------------------------------
+
+def steam_configs():
+  roots = [Path.home() / '.local/share/Steam', Path.home() / '.steam/steam',
+           Path.home() / '.steam/root']
+  seen = set()
+  for root in roots:
+    userdata = root / 'userdata'
+    if not userdata.is_dir():
+      continue
+    for d in sorted(userdata.iterdir()):
+      cfg = d / 'config'
+      if d.name.isdigit() and d.name != '0' and cfg.is_dir():
+        real = cfg.resolve()
+        if real not in seen:
+          seen.add(real)
+          yield cfg
+
+
+def build_entry(launcher, name, icon):
+  exe = '"%s"' % launcher
+  return {
+    'appid': struct.unpack('<i', struct.pack('<I', shortcut_appid(exe, name)))[0],
+    'AppName': name,
+    'Exe': exe,
+    'StartDir': '"%s"' % Path(launcher).parent,
+    'icon': icon or '',
+    'ShortcutPath': '',
+    'LaunchOptions': 'launch %s' % _quote(name),
+    'IsHidden': 0,
+    'AllowDesktopConfig': 1,
+    'AllowOverlay': 1,
+    'OpenVR': 0,
+    'Devkit': 0,
+    'DevkitGameID': '',
+    'DevkitOverrideAppID': 0,
+    'LastPlayTime': 0,
+    'FlatpakAppID': '',
+    'tags': {'0': TAG},
+  }
+
+
+def _quote(name):
+  return '"%s"' % name if ' ' in name else name
+
+
+def sync(remove=False):
+  launcher = str(HERE / 'tvdeck')
+  configs = list(steam_configs())
+  if not configs:
+    print('No Steam user directory found.', file=sys.stderr)
+    return 1
+
+  for cfg in configs:
+    path = cfg / 'shortcuts.vdf'
+    root = {}
+    if path.exists():
+      try:
+        root = vdf_load(path.read_bytes())
+      except Exception as e:
+        print('%s: unreadable (%s); refusing to overwrite' % (path, e), file=sys.stderr)
+        continue
+
+    existing = root.get('shortcuts', {})
+    kept = [v for v in existing.values()
+            if TAG not in (v.get('tags') or {}).values()]
+
+    added = []
+    if not remove:
+      grid = cfg / 'grid'
+      grid.mkdir(parents=True, exist_ok=True)
+      for name, url, domain in services():
+        entry = build_entry(launcher, name, None)
+        appid = shortcut_appid(entry['Exe'], name)
+        icon = fetch_icon(domain, grid / ('%s_icon.png' % appid))
+        if icon:
+          for alias in ('%s.png' % appid, '%sp.png' % appid):
+            shutil.copyfile(icon, grid / alias)
+          entry['icon'] = str(icon)
+        added.append(entry)
+
+    root['shortcuts'] = {str(i): v for i, v in enumerate(kept + added)}
+    if path.exists():
+      backup = path.with_suffix('.vdf.tvdeck-backup')
+      if not backup.exists():
+        shutil.copyfile(path, backup)
+    path.write_bytes(vdf_dump(root))
+    action = 'removed' if remove else 'wrote %d' % len(added)
+    print('%s: %s tvdeck shortcuts (%d others untouched)' % (path, action, len(kept)))
+
+  print('\nRestart Steam to see the changes.')
+  return 0
+
+
+if __name__ == '__main__':
+  cmd = sys.argv[1] if len(sys.argv) > 1 else 'sync'
+  if cmd == 'sync':
+    sys.exit(sync())
+  if cmd == 'remove':
+    sys.exit(sync(remove=True))
+  print('usage: tvdeck shortcuts {sync|remove}', file=sys.stderr)
+  sys.exit(2)

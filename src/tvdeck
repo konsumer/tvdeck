@@ -1,0 +1,96 @@
+#!/bin/bash
+# tvdeck - streaming services as Steam shortcuts, in a real browser.
+#
+# Android TV apps demand hardware-backed Widevine (L1) and hard-fail without it.
+# Browser players negotiate instead: given software Widevine they drop to a
+# lower resolution and play. That is the whole reason this exists.
+set -euo pipefail
+
+HERE=$(cd "$(dirname "$(realpath "$0")")" && pwd)
+SERVICES=${TVDECK_SERVICES:-$HERE/services.conf}
+
+# A dedicated profile keeps TV logins out of the desktop browser, and keeps
+# them persistent across launches.
+PROFILE=${TVDECK_PROFILE:-${XDG_DATA_HOME:-$HOME/.local/share}/tvdeck/chrome}
+BROWSER=${TVDECK_BROWSER:-}
+
+msg() { printf '\033[1;36m::\033[0m %s\n' "$*"; }
+warn() { printf '\033[1;33mwarn:\033[0m %s\n' "$*" >&2; }
+die() { printf '\033[1;31merror:\033[0m %s\n' "$*" >&2; exit 1; }
+
+# Chrome, however it is installed. It must be Chrome or Chromium *with*
+# Widevine: Steam's built-in browser has no CDM and will not decrypt anything.
+find_browser() {
+  [ -n "$BROWSER" ] && { echo "$BROWSER"; return; }
+  if flatpak info com.google.Chrome >/dev/null 2>&1; then
+    echo "flatpak run com.google.Chrome"; return
+  fi
+  local c
+  for c in google-chrome-stable google-chrome chromium chromium-browser; do
+    command -v "$c" >/dev/null 2>&1 && { echo "$c"; return; }
+  done
+  die "no Chrome/Chromium found. Install it, or set TVDECK_BROWSER."
+}
+
+service_url() { # name -> url
+  awk -F'|' -v want="$1" '!/^#/ && NF>=2 && $1 == want { print $2; exit }' "$SERVICES"
+}
+
+cmd_list() {
+  printf '%-14s %s\n' "SERVICE" "URL"
+  awk -F'|' '!/^#/ && NF>=2 { printf "%-14s %s\n", $1, $2 }' "$SERVICES"
+}
+
+cmd_launch() {
+  local name=${1:-}
+  [ -n "$name" ] || die "usage: tvdeck launch <service>"
+  local url; url=$(service_url "$name")
+  [ -n "$url" ] || die "unknown service '$name' (see: tvdeck list)"
+
+  local browser; browser=$(find_browser)
+  mkdir -p "$PROFILE"
+  msg "launching $name"
+
+  # --app gives a window with no tabs or address bar, which is what makes this
+  # feel like a TV app rather than a browser.
+  # shellcheck disable=SC2086
+  exec $browser \
+    --user-data-dir="$PROFILE" \
+    --app="$url" \
+    --start-fullscreen \
+    --autoplay-policy=no-user-gesture-required \
+    ${TVDECK_BROWSER_ARGS:-}
+}
+
+cmd_doctor() {
+  local browser; browser=$(find_browser 2>/dev/null || echo "")
+  printf 'browser:   %s\n' "${browser:-NOT FOUND}"
+  local cdm=""
+  if [ -n "$browser" ] && [ "${browser#flatpak}" != "$browser" ]; then
+    local loc; loc=$(flatpak info --show-location com.google.Chrome 2>/dev/null || true)
+    [ -n "$loc" ] && cdm=$(find "$loc" -name 'libwidevinecdm.so' 2>/dev/null | head -1)
+  else
+    cdm=$(find /opt/google /usr/lib/chromium* -name 'libwidevinecdm.so' 2>/dev/null | head -1)
+  fi
+  printf 'widevine:  %s\n' "${cdm:-NOT FOUND - DRM playback will not work}"
+  printf 'profile:   %s\n' "$PROFILE"
+  printf 'services:  %s\n' "$(awk -F'|' '!/^#/ && NF>=2' "$SERVICES" | wc -l | tr -d ' ')"
+}
+
+case "${1:-}" in
+  list) cmd_list ;;
+  launch) shift; cmd_launch "$@" ;;
+  shortcuts) shift; exec "$HERE/tvdeck-shortcuts" "$@" ;;
+  doctor) cmd_doctor ;;
+  *)
+    cat <<USAGE
+tvdeck - streaming services as Steam shortcuts, in a real browser
+
+  list                    services it knows about
+  launch <service>        open one in a dedicated fullscreen browser window
+  shortcuts sync          add a Steam entry per service (restart Steam after)
+  shortcuts remove        take them out again
+  doctor                  browser, Widevine, profile
+USAGE
+    ;;
+esac

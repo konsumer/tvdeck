@@ -1,0 +1,46 @@
+name: ci
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Unit tests
+        run: python3 tests/test_shortcuts.py
+      - name: Shell syntax
+        run: bash -n src/tvdeck && bash -n install.sh
+      - name: Every service resolves
+        run: |
+          # a service the CLI cannot resolve would fail only at launch time
+          while IFS='|' read -r name url _; do
+            case "$name" in ''|\#*) continue ;; esac
+            got=$(TVDECK_SERVICES=src/services.conf src/tvdeck list | grep -c "^$name") || true
+            [ "$got" -ge 1 ] || { echo "unresolvable: $name"; exit 1; }
+          done < src/services.conf
+          echo "all services resolve"
+      - name: Package
+        run: |
+          mkdir -p out
+          echo "${GITHUB_SHA:0:7} ($(date -u +%Y-%m-%dT%H:%M:%SZ))" > src/VERSION
+          tar -C src -czf out/tvdeck.tar.gz .
+          rm -f src/VERSION
+      - uses: actions/upload-artifact@v4
+        with:
+          name: tvdeck
+          path: out/*
+      - name: Publish rolling 'latest'
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        run: |
+          gh release delete latest --yes --cleanup-tag || true
+          gh release create latest out/* --title "Latest" \
+            --notes "Rolling build from $GITHUB_SHA."
+        env:
+          GH_TOKEN: ${{ github.token }}
